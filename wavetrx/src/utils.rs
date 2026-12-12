@@ -59,7 +59,7 @@ fn bits_to_bytes(bits: &Vec<u8>) -> Vec<u8> {
 
 pub fn bits_to_string(bits: &Vec<u8>) -> String {
     let bytes: Vec<u8> = bits_to_bytes(bits);
-    let string: String = String::from_utf8(bytes).expect("Failed to convert to string");
+    let string: String = String::from_utf8_lossy(&bytes).into_owned();
     string
 }
 

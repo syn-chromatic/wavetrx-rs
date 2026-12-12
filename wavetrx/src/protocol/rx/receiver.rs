@@ -77,12 +77,12 @@ impl Receiver {
         self.buffer.0.append(&mut samples.0);
     }
 
-    pub fn analyze_buffer(&mut self) {
+    pub fn analyze_buffer(&mut self) -> Option<String> {
         let tone_size: usize = self.pulses.tone_size();
 
         if let Some(st_idx) = self.st_idx {
             if self.buffer.0.len() > (st_idx + tone_size) {
-                self.read_ahead(st_idx);
+                return self.read_ahead(st_idx);
             }
         } else {
             if self.buffer.0.len() >= (tone_size * 8) {
@@ -94,6 +94,15 @@ impl Receiver {
                 }
             }
         }
+        None
+    }
+
+    pub fn bits_received(&self) -> usize {
+        self.bits.len()
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.st_idx.is_some()
     }
 
     pub fn save_buffer(&self, filename: &str) {
@@ -140,7 +149,7 @@ impl Receiver {
         }
     }
 
-    fn read_ahead(&mut self, mut st_idx: usize) {
+    fn read_ahead(&mut self, mut st_idx: usize) -> Option<String> {
         let tone_size: usize = self.pulses.tone_size();
         let gap_size: usize = self.pulses.gap_size();
         let size_to_next: usize = tone_size + gap_size;
@@ -154,10 +163,12 @@ impl Receiver {
                 RxOutput::End => {
                     let string: String = bits_to_string(&self.bits);
                     println!("\n# Decoded Bits: {}\n", string);
-                    return self.refresh_all_states();
+                    self.refresh_all_states();
+                    return Some(string);
                 }
                 RxOutput::Error => {
-                    return self.refresh_all_states();
+                    self.refresh_all_states();
+                    return None;
                 }
                 RxOutput::Undefined => {}
             }
@@ -165,6 +176,7 @@ impl Receiver {
             st_idx += size_to_next;
             self.set_st_idx(st_idx);
         }
+        None
     }
 
     fn find_start_idx(&mut self) -> Option<usize> {
