@@ -153,8 +153,12 @@ impl Receiver {
         let tone_size: usize = self.pulses.tone_size();
         let gap_size: usize = self.pulses.gap_size();
         let size_to_next: usize = tone_size + gap_size;
+        let shift: usize = (tone_size / 8).max(1);
 
-        while (st_idx + tone_size) < self.buffer.0.len() {
+        while (st_idx + tone_size + shift) < self.buffer.0.len() {
+            if self.resolver.expects_next() {
+                st_idx = self.realign_on_next(st_idx, shift);
+            }
             match self.receive_bits(st_idx) {
                 RxOutput::Bit(bit) => {
                     self.bits.push(bit);
@@ -192,7 +196,7 @@ impl Receiver {
             let m: RxMagnitudes = self.normalized_magnitudes(st_idx);
             if m.margin_of(m.start) >= DB_THRESHOLD {
                 if st_idx + needed > self.buffer.0.len() {
-                    return None; // not enough audio yet to align and confirm
+                    return None;
                 }
 
                 let mut best_idx: usize = st_idx;
@@ -226,6 +230,27 @@ impl Receiver {
             st_idx += skip;
         }
         None
+    }
+
+    fn realign_on_next(&self, st_idx: usize, shift: usize) -> usize {
+        let step: usize = (shift / 8).max(1);
+        let mut best_idx: usize = st_idx;
+        let mut best: f32 = f32::NEG_INFINITY;
+        let mut idx: usize = st_idx.saturating_sub(shift);
+        while idx <= st_idx + shift {
+            let m: RxMagnitudes = self.normalized_magnitudes(idx);
+            let margin: f32 = m.margin_of(m.next);
+            if margin > best {
+                best = margin;
+                best_idx = idx;
+            }
+            idx += step;
+        }
+        if best >= 0.0 {
+            best_idx
+        } else {
+            st_idx
+        }
     }
 
     fn normalized_window(&self, st_idx: usize) -> Vec<f32> {

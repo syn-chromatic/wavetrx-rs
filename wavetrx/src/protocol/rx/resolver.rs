@@ -189,6 +189,10 @@ impl RxResolver {
         RxOutput::Undefined
     }
 
+    pub fn expects_next(&self) -> bool {
+        self.c_marker.expectation().is_next()
+    }
+
     pub fn reset(&mut self) {
         self.c_marker.unset_selection();
         self.c_marker.set_expectation(RxState::Start);
