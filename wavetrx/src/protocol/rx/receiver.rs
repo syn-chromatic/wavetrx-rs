@@ -180,77 +180,70 @@ impl Receiver {
     }
 
     fn find_start_idx(&mut self) -> Option<usize> {
-        let mut curr_best_idx: Option<usize> = None;
-        let mut curr_best_magnitude: Option<f32> = None;
-        let mut consecutive_fails: usize = 0;
-        let max_consecutive_fails: usize = 5;
+        let tone_size: usize = self.pulses.tone_size();
+        let pulse_size: usize = tone_size + self.pulses.gap_size();
+        let needed: usize = 2 * pulse_size + tone_size;
+        let frequency: f32 = self.profile.markers.start.hz();
+        let skip: usize = self.get_minimum_chunk_size(frequency, 8).max(1);
+        let fine: usize = (tone_size / 64).max(1);
 
         let mut st_idx: usize = 0;
-        let skip_cycles: usize = 8;
-        let tone_size: usize = self.pulses.tone_size();
+        while st_idx + tone_size < self.buffer.0.len() {
+            let m: RxMagnitudes = self.normalized_magnitudes(st_idx);
+            if m.margin_of(m.start) >= DB_THRESHOLD {
+                if st_idx + needed > self.buffer.0.len() {
+                    return None; // not enough audio yet to align and confirm
+                }
 
-        while st_idx < (self.buffer.0.len() - tone_size) {
-            self.re_normalize_pulse_sized_samples(st_idx);
-            let samples: &[f32] = self.get_pulse_sized_samples(st_idx);
-            let start_magnitude: f32 = self.start_margin(samples);
-
-            let terminate: bool = self.start_idx_search(
-                st_idx,
-                start_magnitude,
-                &mut curr_best_idx,
-                &mut curr_best_magnitude,
-                &mut consecutive_fails,
-                max_consecutive_fails,
-            );
-
-            if terminate {
-                break;
-            }
-            self.update_start_idx(&mut st_idx, skip_cycles, &curr_best_magnitude);
-        }
-        curr_best_idx
-    }
-
-    fn start_idx_search(
-        &self,
-        idx: usize,
-        start_magnitude: f32,
-        curr_best_idx: &mut Option<usize>,
-        curr_best_magnitude: &mut Option<f32>,
-        consecutive_fails: &mut usize,
-        max_consecutive_fails: usize,
-    ) -> bool {
-        match curr_best_magnitude {
-            Some(previous_best_magnitude) => {
-                if start_magnitude >= *previous_best_magnitude {
-                    *consecutive_fails = 0;
-                    *curr_best_idx = Some(idx);
-                    *curr_best_magnitude = Some(start_magnitude);
-                } else {
-                    if *consecutive_fails == max_consecutive_fails {
-                        return true;
+                let mut best_idx: usize = st_idx;
+                let mut best: f32 = f32::NEG_INFINITY;
+                let mut idx: usize = st_idx;
+                while idx < st_idx + pulse_size {
+                    let value: f32 = self.normalized_start_magnitude(idx);
+                    if value > best {
+                        best = value;
+                        best_idx = idx;
                     }
-                    *consecutive_fails += 1;
+                    idx += fine;
+                }
+                let from: usize = best_idx.saturating_sub(fine);
+                for idx in from..best_idx + fine {
+                    let value: f32 = self.normalized_start_magnitude(idx);
+                    if value > best {
+                        best = value;
+                        best_idx = idx;
+                    }
+                }
+
+                let start: RxMagnitudes = self.normalized_magnitudes(best_idx);
+                let next: RxMagnitudes = self.normalized_magnitudes(best_idx + pulse_size);
+                if start.margin_of(start.start) >= DB_THRESHOLD
+                    && next.margin_of(next.next) >= DB_THRESHOLD
+                {
+                    return Some(best_idx);
                 }
             }
-            None => {
-                if start_magnitude >= DB_THRESHOLD {
-                    *curr_best_idx = Some(idx);
-                    *curr_best_magnitude = Some(start_magnitude);
-                }
-            }
+            st_idx += skip;
         }
-        false
+        None
     }
 
-    fn update_start_idx(&self, idx: &mut usize, cycles: usize, curr_best_magnitude: &Option<f32>) {
-        if curr_best_magnitude.is_none() {
-            let frequency: f32 = self.profile.markers.start.hz();
-            let idx_skip: usize = self.get_minimum_chunk_size(frequency, cycles);
-            *idx += idx_skip;
-        } else {
-            *idx += 1;
-        }
+    fn normalized_window(&self, st_idx: usize) -> Vec<f32> {
+        let en_idx: usize = self.get_pulse_sized_en_idx(st_idx);
+        let mut window: Vec<f32> = self.buffer.0[st_idx..en_idx].to_vec();
+        let mut normalizer: Normalizer<'_> = Normalizer::new(&mut window);
+        normalizer.normalize_floor(1.0, 0.0);
+        window
+    }
+
+    fn normalized_magnitudes(&self, st_idx: usize) -> RxMagnitudes {
+        let window: Vec<f32> = self.normalized_window(st_idx);
+        self.get_magnitudes(&window)
+    }
+
+    fn normalized_start_magnitude(&self, st_idx: usize) -> f32 {
+        let window: Vec<f32> = self.normalized_window(st_idx);
+        self.get_start_magnitude(&window)
     }
 
     fn receive_bits(&mut self, st_idx: usize) -> RxOutput {
@@ -259,15 +252,6 @@ impl Receiver {
         let magnitudes: RxMagnitudes = self.get_magnitudes(samples);
         let output: RxOutput = self.resolver.resolve(&magnitudes);
         output
-    }
-
-    fn start_margin(&self, samples: &[f32]) -> f32 {
-        let m: RxMagnitudes = self.get_magnitudes(samples);
-        if !m.start.is_finite() {
-            return f32::NEG_INFINITY;
-        }
-        let others: f32 = m.end.max(m.next).max(m.high).max(m.low);
-        m.start - others
     }
 
     fn get_start_magnitude(&self, samples: &[f32]) -> f32 {

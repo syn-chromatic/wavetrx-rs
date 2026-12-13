@@ -100,6 +100,18 @@ impl RxMagnitudes {
         value == loudest && value > MIN_TONE_DB && loudest - runner_up >= self.threshold
     }
 
+    pub fn margin_of(&self, value: f32) -> f32 {
+        if !value.is_finite() {
+            return f32::NEG_INFINITY;
+        }
+        let (loudest, runner_up) = self.two_loudest();
+        if value == loudest {
+            loudest - runner_up
+        } else {
+            value - loudest
+        }
+    }
+
     fn two_loudest(&self) -> (f32, f32) {
         let mut tones = [self.start, self.end, self.next, self.high, self.low];
         tones.sort_by(|a, b| b.total_cmp(a));
