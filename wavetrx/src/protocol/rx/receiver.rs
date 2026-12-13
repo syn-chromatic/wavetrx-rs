@@ -14,7 +14,10 @@ use crate::utils::bits_to_string;
 use crate::utils::read_wav_file;
 
 use crate::consts::DB_THRESHOLD;
+use crate::consts::END_BASELINE_SLOTS;
 use crate::consts::END_ECHO_ALLOWANCE;
+use crate::consts::END_JUMP;
+use crate::consts::END_JUMP_MARGIN;
 use crate::consts::LONG_MARKER_SLOTS;
 use crate::consts::MAX_FRAME_BYTES;
 use crate::consts::NEXT_THRESHOLD;
@@ -172,10 +175,19 @@ impl Receiver {
             self.set_st_idx(st_idx);
         }
 
-        while (st_idx + tone_size + shift) < self.buffer.0.len() {
+        loop {
+            let first: bool = self.frame.phase == Phase::Next && self.frame.diffs.is_empty();
+            let reach: usize = if first { pulse_size / 2 } else { shift };
+            if st_idx + tone_size + reach >= self.buffer.0.len() {
+                break;
+            }
             match self.frame.phase {
                 Phase::Next => {
-                    st_idx = self.align_next(st_idx, shift);
+                    st_idx = if first {
+                        self.align_first_next(st_idx, reach)
+                    } else {
+                        self.align_next(st_idx, shift)
+                    };
                     let t: Tones = self.reader.read(&self.buffer.0, st_idx);
                     if t.next - t.max_except(&[Tone::Next, self.frame.prev]) < NEXT_THRESHOLD {
                         self.refresh_all_states();
@@ -185,13 +197,14 @@ impl Receiver {
                 }
                 Phase::Data => {
                     let t: Tones = self.reader.read(&self.buffer.0, st_idx);
-                    if Self::is_end(&t, self.frame.prev) {
+                    if self.is_end(&t) {
                         let result: Option<String> = self.finish_frame();
                         self.refresh_all_states();
                         return result;
                     }
                     let diff: f32 = t.high - t.low;
                     self.frame.diffs.push(diff);
+                    self.frame.history.push([t.low, t.high, t.end]);
                     let threshold: f32 = if self.frame.diffs.len() >= 4 {
                         split_threshold(&self.frame.diffs)
                     } else {
@@ -213,11 +226,30 @@ impl Receiver {
         None
     }
 
-    fn is_end(t: &Tones, prev: Tone) -> bool {
+    fn is_end(&self, t: &Tones) -> bool {
+        let n: usize = self.frame.diffs.len();
+        if n == 0 || n % 8 != 0 {
+            return false;
+        }
+        let prev: Tone = self.frame.prev;
         let over_low: bool = t.end - t.low >= DB_THRESHOLD;
         let over_high: bool = t.end - t.high >= DB_THRESHOLD
             || (prev == Tone::High && t.end - t.high >= -END_ECHO_ALLOWANCE);
-        over_low && over_high
+        if over_low && over_high {
+            return true;
+        }
+        if self.frame.history.len() < END_BASELINE_SLOTS {
+            return false;
+        }
+        let base = |i: usize| -> f32 {
+            let mut v: Vec<f32> = self.frame.history.iter().map(|h| h[i]).collect();
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+        let low: f32 = t.low - base(0);
+        let high: f32 = t.high - base(1);
+        let end: f32 = t.end - base(2);
+        end >= END_JUMP && end - low.max(high) >= END_JUMP_MARGIN
     }
 
     fn finish_frame(&mut self) -> Option<String> {
@@ -229,6 +261,23 @@ impl Receiver {
         let string: String = bits_to_string(&bits);
         println!("\n# Decoded Bits: {}\n", string);
         Some(string)
+    }
+
+    fn align_first_next(&self, st_idx: usize, reach: usize) -> usize {
+        let step: usize = (reach / 32).max(1);
+        let mut best_idx: usize = st_idx;
+        let mut best: f32 = f32::NEG_INFINITY;
+        let mut idx: usize = st_idx.saturating_sub(reach);
+        while idx <= st_idx + reach {
+            let t: Tones = self.reader.read(&self.buffer.0, idx);
+            let margin: f32 = t.next - t.max_except(&[Tone::Next, Tone::Start]);
+            if margin > best {
+                best = margin;
+                best_idx = idx;
+            }
+            idx += step;
+        }
+        best_idx
     }
 
     fn align_next(&self, st_idx: usize, shift: usize) -> usize {
@@ -315,15 +364,15 @@ impl Receiver {
         let start: RxMagnitudes = self.normalized_magnitudes(st_idx);
         let next: RxMagnitudes = self.normalized_magnitudes(st_idx + pulse_size);
         let start_margin: f32 = start.margin_of(start.start) - DB_THRESHOLD;
-        if next.next < next.start {
-            return f32::NEG_INFINITY;
+        if start_margin < 0.0 {
+            return start_margin - 200.0;
         }
         let rest: f32 = next.low.max(next.high).max(next.end);
         let next_margin: f32 = next.next - rest - DB_THRESHOLD;
         if next_margin < 0.0 {
             return next_margin - 100.0;
         }
-        start_margin.min(next_margin)
+        next_margin
     }
 
     fn normalized_window(&self, st_idx: usize) -> Vec<f32> {
@@ -412,6 +461,7 @@ struct Frame {
     phase: Phase,
     prev: Tone,
     diffs: Vec<f32>,
+    history: Vec<[f32; 3]>,
 }
 
 impl Frame {
@@ -421,6 +471,7 @@ impl Frame {
             phase: Phase::Next,
             prev: Tone::Start,
             diffs: Vec::new(),
+            history: Vec::new(),
         }
     }
 }
@@ -570,8 +621,9 @@ fn feedback_bits(diffs: &[f32], th: f32) -> Vec<u8> {
     for _ in 0..10 {
         let mut sum: [[f32; 2]; 2] = [[0.0; 2]; 2];
         let mut count: [[usize; 2]; 2] = [[0; 2]; 2];
-        for i in 1..diffs.len() {
-            let (p, b) = (bits[i - 1] as usize, bits[i] as usize);
+        for i in 0..diffs.len() {
+            let p: usize = if i == 0 { 0 } else { bits[i - 1] as usize };
+            let b: usize = bits[i] as usize;
             sum[p][b] += diffs[i];
             count[p][b] += 1;
         }
@@ -601,7 +653,7 @@ fn feedback_bits(diffs: &[f32], th: f32) -> Vec<u8> {
         }
         let mut next: Vec<u8> = Vec::with_capacity(diffs.len());
         for (i, &d) in diffs.iter().enumerate() {
-            let c: f32 = if i == 0 { th } else { cut[next[i - 1] as usize] };
+            let c: f32 = if i == 0 { cut[0] } else { cut[next[i - 1] as usize] };
             next.push((d > c) as u8);
         }
         if next == bits {
@@ -617,7 +669,7 @@ fn group_spread(diffs: &[f32], bits: &[u8]) -> f32 {
     let mut sq: [f64; 6] = [0.0; 6];
     let mut n: [f64; 6] = [0.0; 6];
     for i in 0..diffs.len() {
-        let p: usize = if i == 0 { 2 } else { bits[i - 1] as usize };
+        let p: usize = if i == 0 { 0 } else { bits[i - 1] as usize };
         let g: usize = p * 2 + bits[i] as usize;
         let d: f64 = diffs[i] as f64;
         sum[g] += d;

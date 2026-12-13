@@ -37,3 +37,6 @@ pub const MIN_TONE_DB: f32 = -40.0;
 pub const NEXT_THRESHOLD: f32 = 3.0;
 pub const END_ECHO_ALLOWANCE: f32 = 3.0;
 pub const MAX_FRAME_BYTES: usize = 4096;
+pub const END_BASELINE_SLOTS: usize = 16;
+pub const END_JUMP: f32 = 15.0;
+pub const END_JUMP_MARGIN: f32 = 10.0;
