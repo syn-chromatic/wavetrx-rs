@@ -13,6 +13,7 @@ use crate::protocol::profile::SizedPulses;
 use crate::utils::bits_to_string;
 use crate::utils::read_wav_file;
 
+use crate::consts::CONTEXT_BITS;
 use crate::consts::DB_THRESHOLD;
 use crate::consts::END_BASELINE_SLOTS;
 use crate::consts::END_ECHO_ALLOWANCE;
@@ -646,45 +647,57 @@ fn decide_bits(diffs: &[f32]) -> Vec<u8> {
     }
 }
 
+fn context_of(bits: &[u8], i: usize, depth: usize) -> usize {
+    let mut c: usize = 0;
+    for k in 1..=depth {
+        let bit: usize = if i >= k { bits[i - k] as usize } else { 0 };
+        c = c * 2 + bit;
+    }
+    c
+}
+
+fn context_cuts(diffs: &[f32], bits: &[u8]) -> Vec<Vec<Option<f32>>> {
+    let mut cuts: Vec<Vec<Option<f32>>> = Vec::with_capacity(CONTEXT_BITS);
+    for depth in 1..=CONTEXT_BITS {
+        let size: usize = 1 << depth;
+        let mut sum: Vec<[f32; 2]> = vec![[0.0; 2]; size];
+        let mut count: Vec<[usize; 2]> = vec![[0; 2]; size];
+        for i in 0..diffs.len() {
+            let c: usize = context_of(bits, i, depth);
+            let b: usize = bits[i] as usize;
+            sum[c][b] += diffs[i];
+            count[c][b] += 1;
+        }
+        let level: Vec<Option<f32>> = (0..size)
+            .map(|c| {
+                if count[c][0] > 0 && count[c][1] > 0 {
+                    let zero: f32 = sum[c][0] / count[c][0] as f32;
+                    let one: f32 = sum[c][1] / count[c][1] as f32;
+                    Some((zero + one) / 2.0)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        cuts.push(level);
+    }
+    cuts
+}
+
 fn feedback_bits(diffs: &[f32], th: f32) -> Vec<u8> {
     let mut bits: Vec<u8> = diffs.iter().map(|&d| (d > th) as u8).collect();
-    for _ in 0..10 {
-        let mut sum: [[f32; 2]; 2] = [[0.0; 2]; 2];
-        let mut count: [[usize; 2]; 2] = [[0; 2]; 2];
-        for i in 0..diffs.len() {
-            let p: usize = if i == 0 { 0 } else { bits[i - 1] as usize };
-            let b: usize = bits[i] as usize;
-            sum[p][b] += diffs[i];
-            count[p][b] += 1;
-        }
-        let mut mean: [[Option<f32>; 2]; 2] = [[None; 2]; 2];
-        for p in 0..2 {
-            for b in 0..2 {
-                if count[p][b] > 0 {
-                    mean[p][b] = Some(sum[p][b] / count[p][b] as f32);
-                }
-            }
-        }
-        for p in 0..2 {
-            for b in 0..2 {
-                if mean[p][b].is_none() {
-                    let o: usize = 1 - p;
-                    if let (Some(x), Some(y), Some(z)) = (mean[o][b], mean[p][1 - b], mean[o][1 - b]) {
-                        mean[p][b] = Some(x + y - z);
-                    }
-                }
-            }
-        }
-        let mut cut: [f32; 2] = [th; 2];
-        for p in 0..2 {
-            if let (Some(a), Some(b)) = (mean[p][0], mean[p][1]) {
-                cut[p] = (a + b) / 2.0;
-            }
-        }
+    for _ in 0..15 {
+        let cuts: Vec<Vec<Option<f32>>> = context_cuts(diffs, &bits);
         let mut next: Vec<u8> = Vec::with_capacity(diffs.len());
         for (i, &d) in diffs.iter().enumerate() {
-            let c: f32 = if i == 0 { cut[0] } else { cut[next[i - 1] as usize] };
-            next.push((d > c) as u8);
+            let mut cut: f32 = th;
+            for depth in (1..=CONTEXT_BITS).rev() {
+                if let Some(c) = cuts[depth - 1][context_of(&next, i, depth)] {
+                    cut = c;
+                    break;
+                }
+            }
+            next.push((d > cut) as u8);
         }
         if next == bits {
             break;
@@ -695,19 +708,19 @@ fn feedback_bits(diffs: &[f32], th: f32) -> Vec<u8> {
 }
 
 fn group_spread(diffs: &[f32], bits: &[u8]) -> f32 {
-    let mut sum: [f64; 6] = [0.0; 6];
-    let mut sq: [f64; 6] = [0.0; 6];
-    let mut n: [f64; 6] = [0.0; 6];
+    let groups: usize = 2 << CONTEXT_BITS;
+    let mut sum: Vec<f64> = vec![0.0; groups];
+    let mut sq: Vec<f64> = vec![0.0; groups];
+    let mut n: Vec<f64> = vec![0.0; groups];
     for i in 0..diffs.len() {
-        let p: usize = if i == 0 { 0 } else { bits[i - 1] as usize };
-        let g: usize = p * 2 + bits[i] as usize;
+        let g: usize = context_of(bits, i, CONTEXT_BITS) * 2 + bits[i] as usize;
         let d: f64 = diffs[i] as f64;
         sum[g] += d;
         sq[g] += d * d;
         n[g] += 1.0;
     }
     let mut total: f64 = 0.0;
-    for g in 0..6 {
+    for g in 0..groups {
         if n[g] > 0.0 {
             total += sq[g] - sum[g] * sum[g] / n[g];
         }
