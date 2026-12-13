@@ -19,7 +19,9 @@ use crate::consts::END_ECHO_ALLOWANCE;
 use crate::consts::END_JUMP;
 use crate::consts::END_JUMP_MARGIN;
 use crate::consts::LONG_MARKER_SLOTS;
+use crate::consts::DRIFT_STEP;
 use crate::consts::MAX_FRAME_BYTES;
+use crate::consts::NEXT_ECHO_ALLOWANCE;
 use crate::consts::NEXT_THRESHOLD;
 
 pub struct Receiver {
@@ -186,17 +188,23 @@ impl Receiver {
                     st_idx = if first {
                         self.align_first_next(st_idx, reach)
                     } else {
-                        self.align_next(st_idx, shift)
+                        let best: usize = self.align_next(st_idx, shift);
+                        if best > st_idx {
+                            st_idx + (best - st_idx).min(DRIFT_STEP)
+                        } else {
+                            st_idx - (st_idx - best).min(DRIFT_STEP)
+                        }
                     };
                     let t: Tones = self.reader.read(&self.buffer.0, st_idx);
-                    if t.next - t.max_except(&[Tone::Next, self.frame.prev]) < NEXT_THRESHOLD {
+                    let others: f32 = t.max_except(&[Tone::Next, Tone::Low, Tone::High, self.frame.prev]);
+                    if t.next - others < NEXT_THRESHOLD || t.next - t.low.max(t.high) < -NEXT_ECHO_ALLOWANCE {
                         self.refresh_all_states();
                         return None;
                     }
                     self.frame.phase = Phase::Data;
                 }
                 Phase::Data => {
-                    let t: Tones = self.reader.read(&self.buffer.0, st_idx);
+                    let t: Tones = self.read_peak(st_idx, shift);
                     if self.is_end(&t) {
                         let result: Option<String> = self.finish_frame();
                         self.refresh_all_states();
@@ -261,6 +269,28 @@ impl Receiver {
         let string: String = bits_to_string(&bits);
         println!("\n# Decoded Bits: {}\n", string);
         Some(string)
+    }
+
+    fn read_peak(&self, st_idx: usize, shift: usize) -> Tones {
+        let step: usize = (shift / 6).max(1);
+        let mut peak: Tones = Tones {
+            low: f32::NEG_INFINITY,
+            next: f32::NEG_INFINITY,
+            high: f32::NEG_INFINITY,
+            start: f32::NEG_INFINITY,
+            end: f32::NEG_INFINITY,
+        };
+        let mut idx: usize = st_idx.saturating_sub(shift);
+        while idx <= st_idx + shift {
+            let t: Tones = self.reader.read(&self.buffer.0, idx);
+            peak.low = peak.low.max(t.low);
+            peak.next = peak.next.max(t.next);
+            peak.high = peak.high.max(t.high);
+            peak.start = peak.start.max(t.start);
+            peak.end = peak.end.max(t.end);
+            idx += step;
+        }
+        peak
     }
 
     fn align_first_next(&self, st_idx: usize, reach: usize) -> usize {

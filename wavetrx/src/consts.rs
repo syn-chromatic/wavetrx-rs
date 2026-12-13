@@ -40,3 +40,5 @@ pub const MAX_FRAME_BYTES: usize = 4096;
 pub const END_BASELINE_SLOTS: usize = 16;
 pub const END_JUMP: f32 = 15.0;
 pub const END_JUMP_MARGIN: f32 = 10.0;
+pub const NEXT_ECHO_ALLOWANCE: f32 = 6.0;
+pub const DRIFT_STEP: usize = 1;
