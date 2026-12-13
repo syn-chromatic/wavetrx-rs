@@ -73,7 +73,7 @@ impl Receiver {
     }
 
     pub fn add_samples(&mut self, samples: &mut NormSamples) {
-        samples.normalize(1.0, 0.1);
+        samples.normalize(1.0, 0.0);
         self.buffer.0.append(&mut samples.0);
     }
 
@@ -192,7 +192,7 @@ impl Receiver {
         while st_idx < (self.buffer.0.len() - tone_size) {
             self.re_normalize_pulse_sized_samples(st_idx);
             let samples: &[f32] = self.get_pulse_sized_samples(st_idx);
-            let start_magnitude: f32 = self.get_start_magnitude(samples);
+            let start_magnitude: f32 = self.start_margin(samples);
 
             let terminate: bool = self.start_idx_search(
                 st_idx,
@@ -222,7 +222,7 @@ impl Receiver {
     ) -> bool {
         match curr_best_magnitude {
             Some(previous_best_magnitude) => {
-                if start_magnitude >= *previous_best_magnitude && start_magnitude <= DB_THRESHOLD {
+                if start_magnitude >= *previous_best_magnitude {
                     *consecutive_fails = 0;
                     *curr_best_idx = Some(idx);
                     *curr_best_magnitude = Some(start_magnitude);
@@ -234,7 +234,7 @@ impl Receiver {
                 }
             }
             None => {
-                if start_magnitude >= -DB_THRESHOLD && start_magnitude <= DB_THRESHOLD {
+                if start_magnitude >= DB_THRESHOLD {
                     *curr_best_idx = Some(idx);
                     *curr_best_magnitude = Some(start_magnitude);
                 }
@@ -259,6 +259,15 @@ impl Receiver {
         let magnitudes: RxMagnitudes = self.get_magnitudes(samples);
         let output: RxOutput = self.resolver.resolve(&magnitudes);
         output
+    }
+
+    fn start_margin(&self, samples: &[f32]) -> f32 {
+        let m: RxMagnitudes = self.get_magnitudes(samples);
+        if !m.start.is_finite() {
+            return f32::NEG_INFINITY;
+        }
+        let others: f32 = m.end.max(m.next).max(m.high).max(m.low);
+        m.start - others
     }
 
     fn get_start_magnitude(&self, samples: &[f32]) -> f32 {
@@ -331,7 +340,7 @@ impl Receiver {
         let samples: &mut [f32] = self.get_mut_pulse_sized_samples(st_idx);
 
         let mut normalizer: Normalizer<'_> = Normalizer::new(samples);
-        normalizer.normalize_floor(1.0, 0.1);
+        normalizer.normalize_floor(1.0, 0.0);
     }
 
     fn get_pulse_sized_en_idx(&self, st_idx: usize) -> usize {

@@ -1,3 +1,5 @@
+use crate::consts::MIN_TONE_DB;
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum RxState {
     Start,
@@ -94,7 +96,14 @@ impl RxMagnitudes {
     }
 
     pub fn within_threshold(&self, value: f32) -> bool {
-        value >= -self.threshold && value <= self.threshold
+        let (loudest, runner_up) = self.two_loudest();
+        value == loudest && value > MIN_TONE_DB && loudest - runner_up >= self.threshold
+    }
+
+    fn two_loudest(&self) -> (f32, f32) {
+        let mut tones = [self.start, self.end, self.next, self.high, self.low];
+        tones.sort_by(|a, b| b.total_cmp(a));
+        (tones[0], tones[1])
     }
 }
 
