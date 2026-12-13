@@ -30,5 +30,5 @@ impl FastProfile {
 
 pub const LP_FILTER: f32 = 18_000.0;
 pub const HP_FILTER: f32 = 200.0;
-pub const DB_THRESHOLD: f32 = 8.0;
+pub const DB_THRESHOLD: f32 = 6.0;
 pub const MIN_TONE_DB: f32 = -40.0;
