@@ -253,7 +253,7 @@ impl Receiver {
         let start: RxMagnitudes = self.normalized_magnitudes(st_idx);
         let next: RxMagnitudes = self.normalized_magnitudes(st_idx + pulse_size);
         let start_margin: f32 = start.margin_of(start.start) - DB_THRESHOLD;
-        let next_margin: f32 = next.margin_of(next.next) - READ_THRESHOLD;
+        let next_margin: f32 = next.margin_of(next.next) - DB_THRESHOLD;
         if next_margin < 0.0 {
             return next_margin - 100.0;
         }
