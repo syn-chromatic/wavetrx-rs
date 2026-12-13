@@ -1,3 +1,4 @@
+use crate::consts::DB_THRESHOLD;
 use crate::consts::MIN_TONE_DB;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -50,7 +51,11 @@ impl RxState {
             RxState::Bit => magnitudes.prominent_bit_magnitude(),
             RxState::Unset => return false,
         };
-        magnitudes.within_threshold(value)
+        let threshold: f32 = match self {
+            RxState::Bit => magnitudes.threshold,
+            _ => DB_THRESHOLD,
+        };
+        magnitudes.within_threshold_of(value, threshold)
     }
 }
 
@@ -98,6 +103,11 @@ impl RxMagnitudes {
     pub fn within_threshold(&self, value: f32) -> bool {
         let (loudest, runner_up) = self.two_loudest();
         value == loudest && value > MIN_TONE_DB && loudest - runner_up >= self.threshold
+    }
+
+    pub fn within_threshold_of(&self, value: f32, threshold: f32) -> bool {
+        let (loudest, runner_up) = self.two_loudest();
+        value == loudest && value > MIN_TONE_DB && loudest - runner_up >= threshold
     }
 
     pub fn margin_of(&self, value: f32) -> f32 {
