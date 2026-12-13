@@ -15,6 +15,8 @@ use crate::utils::bits_to_string;
 use crate::utils::read_wav_file;
 
 use crate::consts::DB_THRESHOLD;
+use crate::consts::LONG_MARKER_SLOTS;
+use crate::consts::READ_THRESHOLD;
 
 pub struct Receiver {
     profile: Profile,
@@ -130,7 +132,8 @@ impl Receiver {
         if let Some(st_idx) = self.st_idx {
             self.drain_buffer_to_start_index(st_idx)
         } else {
-            let idx: usize = self.buffer.0.len() - (self.pulses.tone_size() * 8);
+            let keep: usize = (self.pulses.tone_size() * 8).max(self.start_search_size());
+            let idx: usize = self.buffer.0.len().saturating_sub(keep);
             self.drain_buffer_to_start_index(idx);
         }
         self.buffer.0.shrink_to_fit();
@@ -185,51 +188,76 @@ impl Receiver {
 
     fn find_start_idx(&mut self) -> Option<usize> {
         let tone_size: usize = self.pulses.tone_size();
-        let pulse_size: usize = tone_size + self.pulses.gap_size();
-        let needed: usize = 2 * pulse_size + tone_size;
+        let gap_size: usize = self.pulses.gap_size();
+        let pulse_size: usize = tone_size + gap_size;
+        let long_size: usize = tone_size * LONG_MARKER_SLOTS + gap_size * (LONG_MARKER_SLOTS - 1);
         let frequency: f32 = self.profile.markers.start.hz();
         let skip: usize = self.get_minimum_chunk_size(frequency, 8).max(1);
         let fine: usize = (tone_size / 64).max(1);
+        let coarse: usize = fine * 4;
+        let reach: usize = long_size + gap_size + pulse_size;
+        let needed: usize = self.start_search_size();
 
         let mut st_idx: usize = 0;
         while st_idx + tone_size < self.buffer.0.len() {
             let m: RxMagnitudes = self.normalized_magnitudes(st_idx);
             if m.margin_of(m.start) >= DB_THRESHOLD {
-                if st_idx + needed > self.buffer.0.len() {
+                let from: usize = st_idx.saturating_sub(skip);
+                if from + needed > self.buffer.0.len() {
                     return None;
                 }
 
-                let mut best_idx: usize = st_idx;
+                let mut best_idx: usize = from;
                 let mut best: f32 = f32::NEG_INFINITY;
-                let mut idx: usize = st_idx;
-                while idx < st_idx + pulse_size {
-                    let value: f32 = self.normalized_start_magnitude(idx);
-                    if value > best {
-                        best = value;
+                let mut idx: usize = from;
+                while idx < from + reach {
+                    let score: f32 = self.sync_score(idx, pulse_size);
+                    if score > best {
+                        best = score;
+                        best_idx = idx;
+                    }
+                    idx += coarse;
+                }
+                let mut idx: usize = best_idx.saturating_sub(coarse);
+                let until: usize = best_idx + coarse;
+                while idx < until {
+                    let score: f32 = self.sync_score(idx, pulse_size);
+                    if score > best {
+                        best = score;
                         best_idx = idx;
                     }
                     idx += fine;
                 }
-                let from: usize = best_idx.saturating_sub(fine);
-                for idx in from..best_idx + fine {
-                    let value: f32 = self.normalized_start_magnitude(idx);
-                    if value > best {
-                        best = value;
-                        best_idx = idx;
-                    }
-                }
 
-                let start: RxMagnitudes = self.normalized_magnitudes(best_idx);
-                let next: RxMagnitudes = self.normalized_magnitudes(best_idx + pulse_size);
-                if start.margin_of(start.start) >= DB_THRESHOLD
-                    && next.margin_of(next.next) >= DB_THRESHOLD
-                {
+                if best >= 0.0 {
                     return Some(best_idx);
                 }
             }
             st_idx += skip;
         }
         None
+    }
+
+    fn start_search_size(&self) -> usize {
+        let tone_size: usize = self.pulses.tone_size();
+        let gap_size: usize = self.pulses.gap_size();
+        let pulse_size: usize = tone_size + gap_size;
+        let long_size: usize = tone_size * LONG_MARKER_SLOTS + gap_size * (LONG_MARKER_SLOTS - 1);
+        let frequency: f32 = self.profile.markers.start.hz();
+        let skip: usize = self.get_minimum_chunk_size(frequency, 8).max(1);
+        let coarse: usize = (tone_size / 64).max(1) * 4;
+        skip + long_size + gap_size + pulse_size + coarse + pulse_size + tone_size
+    }
+
+    fn sync_score(&self, st_idx: usize, pulse_size: usize) -> f32 {
+        let start: RxMagnitudes = self.normalized_magnitudes(st_idx);
+        let next: RxMagnitudes = self.normalized_magnitudes(st_idx + pulse_size);
+        let start_margin: f32 = start.margin_of(start.start) - DB_THRESHOLD;
+        let next_margin: f32 = next.margin_of(next.next) - READ_THRESHOLD;
+        if next_margin < 0.0 {
+            return next_margin - 100.0;
+        }
+        start_margin.min(next_margin)
     }
 
     fn realign_on_next(&self, st_idx: usize, shift: usize) -> usize {
@@ -266,15 +294,11 @@ impl Receiver {
         self.get_magnitudes(&window)
     }
 
-    fn normalized_start_magnitude(&self, st_idx: usize) -> f32 {
-        let window: Vec<f32> = self.normalized_window(st_idx);
-        self.get_start_magnitude(&window)
-    }
-
     fn receive_bits(&mut self, st_idx: usize) -> RxOutput {
         self.re_normalize_pulse_sized_samples(st_idx);
         let samples: &[f32] = self.get_pulse_sized_samples(st_idx);
-        let magnitudes: RxMagnitudes = self.get_magnitudes(samples);
+        let mut magnitudes: RxMagnitudes = self.get_magnitudes(samples);
+        magnitudes.threshold = READ_THRESHOLD;
         let output: RxOutput = self.resolver.resolve(&magnitudes);
         output
     }

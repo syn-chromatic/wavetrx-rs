@@ -8,6 +8,7 @@ use hound::WavWriter;
 
 use super::tone::ToneGenerator;
 use crate::audio::types::AudioSpec;
+use crate::consts::LONG_MARKER_SLOTS;
 use crate::protocol::profile::Profile;
 
 pub struct Transmitter {
@@ -81,7 +82,10 @@ impl Transmitter {
         let tone_duration: usize = self.profile.pulses.tone.as_micros::<usize>();
         let gap_duration: usize = self.profile.pulses.gap.as_micros::<usize>();
         let frequency: f32 = self.profile.markers.start.hz();
+        let long_duration: usize = Self::long_marker_duration(tone_duration, gap_duration);
 
+        tone.append_sine_faded_tone(frequency, long_duration, fade)?;
+        tone.append_tone(0.0, gap_duration)?;
         tone.append_sine_faded_tone(frequency, tone_duration, fade)?;
         tone.append_tone(0.0, gap_duration)?;
         Ok(())
@@ -95,10 +99,15 @@ impl Transmitter {
         let tone_duration: usize = self.profile.pulses.tone.as_micros::<usize>();
         let gap_duration: usize = self.profile.pulses.gap.as_micros::<usize>();
         let frequency: f32 = self.profile.markers.end.hz();
+        let long_duration: usize = Self::long_marker_duration(tone_duration, gap_duration);
 
-        tone.append_sine_faded_tone(frequency, tone_duration, fade)?;
+        tone.append_sine_faded_tone(frequency, long_duration, fade)?;
         tone.append_tone(0.0, gap_duration)?;
         Ok(())
+    }
+
+    fn long_marker_duration(tone_duration: usize, gap_duration: usize) -> usize {
+        tone_duration * LONG_MARKER_SLOTS + gap_duration * (LONG_MARKER_SLOTS - 1)
     }
 
     fn append_next(
