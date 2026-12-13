@@ -253,7 +253,10 @@ impl RxResolver {
     ) -> Option<RxOutput> {
         if !has_end {
             let expectation: &RxState = self.e_marker.expectation();
-            if !initial_expectation && expectation.within_threshold(magnitudes) {
+            if !initial_expectation
+                && expectation.is_next()
+                && magnitudes.within_threshold_of(magnitudes.next, magnitudes.threshold)
+            {
                 return Some(RxOutput::End);
             }
 
