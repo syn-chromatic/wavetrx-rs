@@ -37,6 +37,20 @@ impl FourierMagnitude {
         magnitude_db
     }
 
+    pub fn get_magnitudes(&self, samples: &[f32], frequencies: &[f32]) -> Vec<f32> {
+        let mut buffer: Vec<Complex<f32>> = samples.iter().map(|&s| Complex::new(s, 0.0)).collect();
+        self.fft.process(&mut buffer);
+        let normalization_factor: f32 = 2.0 / self.pulses.tone_size() as f32;
+        frequencies
+            .iter()
+            .map(|&f| {
+                let k: usize = self.get_frequency_bin(f);
+                let magnitude: f32 = buffer[k].norm_sqr().sqrt() * normalization_factor;
+                20.0 * magnitude.log10()
+            })
+            .collect()
+    }
+
     pub fn get_frequency_bin(&self, target_frequency: f32) -> usize {
         let sample_rate: f32 = self.spec.sample_rate() as f32;
         let sample_size: f32 = self.pulses.tone_size() as f32;

@@ -339,53 +339,16 @@ impl Receiver {
         self.get_magnitudes(&window)
     }
 
-    fn get_start_magnitude(&self, samples: &[f32]) -> f32 {
-        let frequency: f32 = self.profile.markers.start.hz();
-        let magnitude: f32 = self.magnitude.get_magnitude(samples, frequency);
-        magnitude
-    }
-
-    fn get_end_magnitude(&self, samples: &[f32]) -> f32 {
-        let frequency: f32 = self.profile.markers.end.hz();
-        let magnitude: f32 = self.magnitude.get_magnitude(samples, frequency);
-        magnitude
-    }
-
-    fn get_next_magnitude(&self, samples: &[f32]) -> f32 {
-        let frequency: f32 = self.profile.markers.next.hz();
-        let magnitude: f32 = self.magnitude.get_magnitude(samples, frequency);
-        magnitude
-    }
-
-    fn get_high_magnitude(&self, samples: &[f32]) -> f32 {
-        let frequency: f32 = self.profile.bits.high.hz();
-        let magnitude: f32 = self.magnitude.get_magnitude(samples, frequency);
-        magnitude
-    }
-
-    fn get_low_magnitude(&self, samples: &[f32]) -> f32 {
-        let frequency: f32 = self.profile.bits.low.hz();
-        let magnitude: f32 = self.magnitude.get_magnitude(samples, frequency);
-        magnitude
-    }
-
     fn get_magnitudes(&self, samples: &[f32]) -> RxMagnitudes {
-        let start_magnitude: f32 = self.get_start_magnitude(samples);
-        let end_magnitude: f32 = self.get_end_magnitude(samples);
-        let next_magnitude: f32 = self.get_next_magnitude(samples);
-        let high_magnitude: f32 = self.get_high_magnitude(samples);
-        let low_magnitude: f32 = self.get_low_magnitude(samples);
-
-        let magnitudes: RxMagnitudes = RxMagnitudes::new(
-            start_magnitude,
-            end_magnitude,
-            next_magnitude,
-            high_magnitude,
-            low_magnitude,
-            DB_THRESHOLD,
-        );
-
-        magnitudes
+        let frequencies: [f32; 5] = [
+            self.profile.markers.start.hz(),
+            self.profile.markers.end.hz(),
+            self.profile.markers.next.hz(),
+            self.profile.bits.high.hz(),
+            self.profile.bits.low.hz(),
+        ];
+        let m: Vec<f32> = self.magnitude.get_magnitudes(samples, &frequencies);
+        RxMagnitudes::new(m[0], m[1], m[2], m[3], m[4], DB_THRESHOLD)
     }
 
     fn get_minimum_chunk_size(&self, frequency: f32, cycles: usize) -> usize {
