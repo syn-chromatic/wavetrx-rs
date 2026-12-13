@@ -225,8 +225,7 @@ impl Receiver {
         if n == 0 || n % 8 != 0 {
             return None;
         }
-        let threshold: f32 = split_threshold(&self.frame.diffs);
-        let bits: Vec<u8> = self.frame.diffs.iter().map(|&d| (d > threshold) as u8).collect();
+        let bits: Vec<u8> = decide_bits(&self.frame.diffs);
         let string: String = bits_to_string(&bits);
         println!("\n# Decoded Bits: {}\n", string);
         Some(string)
@@ -316,7 +315,11 @@ impl Receiver {
         let start: RxMagnitudes = self.normalized_magnitudes(st_idx);
         let next: RxMagnitudes = self.normalized_magnitudes(st_idx + pulse_size);
         let start_margin: f32 = start.margin_of(start.start) - DB_THRESHOLD;
-        let next_margin: f32 = next.margin_of(next.next) - DB_THRESHOLD;
+        if next.next < next.start {
+            return f32::NEG_INFINITY;
+        }
+        let rest: f32 = next.low.max(next.high).max(next.end);
+        let next_margin: f32 = next.next - rest - DB_THRESHOLD;
         if next_margin < 0.0 {
             return next_margin - 100.0;
         }
@@ -567,4 +570,102 @@ fn split_threshold(values: &[f32]) -> f32 {
         }
     }
     cut
+}
+
+fn decide_bits(diffs: &[f32]) -> Vec<u8> {
+    let lo: f32 = diffs.iter().cloned().fold(f32::INFINITY, f32::min);
+    let hi: f32 = diffs.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let mut best: Option<(f32, Vec<u8>)> = None;
+    let mut seen: Vec<Vec<u8>> = Vec::new();
+    let mut th: f32 = lo + 0.25;
+    while th < hi {
+        let start: Vec<u8> = diffs.iter().map(|&d| (d > th) as u8).collect();
+        if !seen.contains(&start) {
+            let bits: Vec<u8> = feedback_bits(diffs, th);
+            let ones: usize = bits.iter().filter(|&&b| b == 1).count();
+            if ones > 0 && ones < bits.len() {
+                let cost: f32 = group_spread(diffs, &bits);
+                if best.as_ref().map_or(true, |(c, _)| cost < *c) {
+                    best = Some((cost, bits));
+                }
+            }
+            seen.push(start);
+        }
+        th += 0.5;
+    }
+    match best {
+        Some((_, bits)) => bits,
+        None => {
+            let threshold: f32 = split_threshold(diffs);
+            diffs.iter().map(|&d| (d > threshold) as u8).collect()
+        }
+    }
+}
+
+fn feedback_bits(diffs: &[f32], th: f32) -> Vec<u8> {
+    let mut bits: Vec<u8> = diffs.iter().map(|&d| (d > th) as u8).collect();
+    for _ in 0..10 {
+        let mut sum: [[f32; 2]; 2] = [[0.0; 2]; 2];
+        let mut count: [[usize; 2]; 2] = [[0; 2]; 2];
+        for i in 1..diffs.len() {
+            let (p, b) = (bits[i - 1] as usize, bits[i] as usize);
+            sum[p][b] += diffs[i];
+            count[p][b] += 1;
+        }
+        let mut mean: [[Option<f32>; 2]; 2] = [[None; 2]; 2];
+        for p in 0..2 {
+            for b in 0..2 {
+                if count[p][b] > 0 {
+                    mean[p][b] = Some(sum[p][b] / count[p][b] as f32);
+                }
+            }
+        }
+        for p in 0..2 {
+            for b in 0..2 {
+                if mean[p][b].is_none() {
+                    let o: usize = 1 - p;
+                    if let (Some(x), Some(y), Some(z)) = (mean[o][b], mean[p][1 - b], mean[o][1 - b]) {
+                        mean[p][b] = Some(x + y - z);
+                    }
+                }
+            }
+        }
+        let mut cut: [f32; 2] = [th; 2];
+        for p in 0..2 {
+            if let (Some(a), Some(b)) = (mean[p][0], mean[p][1]) {
+                cut[p] = (a + b) / 2.0;
+            }
+        }
+        let mut next: Vec<u8> = Vec::with_capacity(diffs.len());
+        for (i, &d) in diffs.iter().enumerate() {
+            let c: f32 = if i == 0 { th } else { cut[next[i - 1] as usize] };
+            next.push((d > c) as u8);
+        }
+        if next == bits {
+            break;
+        }
+        bits = next;
+    }
+    bits
+}
+
+fn group_spread(diffs: &[f32], bits: &[u8]) -> f32 {
+    let mut sum: [f64; 6] = [0.0; 6];
+    let mut sq: [f64; 6] = [0.0; 6];
+    let mut n: [f64; 6] = [0.0; 6];
+    for i in 0..diffs.len() {
+        let p: usize = if i == 0 { 2 } else { bits[i - 1] as usize };
+        let g: usize = p * 2 + bits[i] as usize;
+        let d: f64 = diffs[i] as f64;
+        sum[g] += d;
+        sq[g] += d * d;
+        n[g] += 1.0;
+    }
+    let mut total: f64 = 0.0;
+    for g in 0..6 {
+        if n[g] > 0.0 {
+            total += sq[g] - sum[g] * sum[g] / n[g];
+        }
+    }
+    total as f32
 }
