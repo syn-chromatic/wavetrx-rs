@@ -34,3 +34,6 @@ pub const DB_THRESHOLD: f32 = 6.0;
 pub const READ_THRESHOLD: f32 = 0.0;
 pub const LONG_MARKER_SLOTS: usize = 1;
 pub const MIN_TONE_DB: f32 = -40.0;
+pub const NEXT_THRESHOLD: f32 = 3.0;
+pub const END_ECHO_ALLOWANCE: f32 = 3.0;
+pub const MAX_FRAME_BYTES: usize = 4096;

@@ -1,7 +1,6 @@
 use std::path::Path;
 
 use super::resolver::RxMagnitudes;
-use super::resolver::RxOutput;
 use super::resolver::RxResolver;
 
 use crate::audio::spectrum::FourierMagnitude;
@@ -15,8 +14,10 @@ use crate::utils::bits_to_string;
 use crate::utils::read_wav_file;
 
 use crate::consts::DB_THRESHOLD;
+use crate::consts::END_ECHO_ALLOWANCE;
 use crate::consts::LONG_MARKER_SLOTS;
-use crate::consts::READ_THRESHOLD;
+use crate::consts::MAX_FRAME_BYTES;
+use crate::consts::NEXT_THRESHOLD;
 
 pub struct Receiver {
     profile: Profile,
@@ -27,6 +28,8 @@ pub struct Receiver {
     resolver: RxResolver,
     magnitude: FourierMagnitude,
     st_idx: Option<usize>,
+    reader: ToneReader,
+    frame: Frame,
 }
 
 impl Receiver {
@@ -37,6 +40,7 @@ impl Receiver {
         let resolver: RxResolver = RxResolver::new();
         let magnitude: FourierMagnitude = FourierMagnitude::new(&pulses, &spec);
         let st_idx: Option<usize> = None;
+        let reader: ToneReader = ToneReader::new(&profile, &pulses, &spec);
         Receiver {
             profile,
             pulses,
@@ -46,6 +50,8 @@ impl Receiver {
             resolver,
             magnitude,
             st_idx,
+            reader,
+            frame: Frame::new(),
         }
     }
 
@@ -61,6 +67,7 @@ impl Receiver {
         let resolver: RxResolver = RxResolver::new();
         let magnitude: FourierMagnitude = FourierMagnitude::new(&pulses, &spec);
         let st_idx: Option<usize> = None;
+        let reader: ToneReader = ToneReader::new(&profile, &pulses, &spec);
 
         Self {
             profile,
@@ -71,11 +78,12 @@ impl Receiver {
             resolver,
             magnitude,
             st_idx,
+            reader,
+            frame: Frame::new(),
         }
     }
 
     pub fn add_samples(&mut self, samples: &mut NormSamples) {
-        samples.normalize(1.0, 0.0);
         self.buffer.0.append(&mut samples.0);
     }
 
@@ -125,6 +133,7 @@ impl Receiver {
         self.drain_buffer();
         self.clear_bits();
         self.resolver.reset();
+        self.frame = Frame::new();
         self.unset_st_idx();
     }
 
@@ -154,36 +163,90 @@ impl Receiver {
 
     fn read_ahead(&mut self, mut st_idx: usize) -> Option<String> {
         let tone_size: usize = self.pulses.tone_size();
-        let gap_size: usize = self.pulses.gap_size();
-        let size_to_next: usize = tone_size + gap_size;
+        let pulse_size: usize = tone_size + self.pulses.gap_size();
         let shift: usize = (tone_size / 8).max(1);
 
-        while (st_idx + tone_size + shift) < self.buffer.0.len() {
-            if self.resolver.expects_next() {
-                st_idx = self.realign_on_next(st_idx, shift);
-            }
-            match self.receive_bits(st_idx) {
-                RxOutput::Bit(bit) => {
-                    self.bits.push(bit);
-                    print!("# Bits Received: {}  \r", self.bits.len());
-                }
-                RxOutput::End => {
-                    let string: String = bits_to_string(&self.bits);
-                    println!("\n# Decoded Bits: {}\n", string);
-                    self.refresh_all_states();
-                    return Some(string);
-                }
-                RxOutput::Error => {
-                    self.refresh_all_states();
-                    return None;
-                }
-                RxOutput::Undefined => {}
-            }
+        if !self.frame.started {
+            self.frame.started = true;
+            st_idx += pulse_size;
+            self.set_st_idx(st_idx);
+        }
 
-            st_idx += size_to_next;
+        while (st_idx + tone_size + shift) < self.buffer.0.len() {
+            match self.frame.phase {
+                Phase::Next => {
+                    st_idx = self.align_next(st_idx, shift);
+                    let t: Tones = self.reader.read(&self.buffer.0, st_idx);
+                    if t.next - t.max_except(&[Tone::Next, self.frame.prev]) < NEXT_THRESHOLD {
+                        self.refresh_all_states();
+                        return None;
+                    }
+                    self.frame.phase = Phase::Data;
+                }
+                Phase::Data => {
+                    let t: Tones = self.reader.read(&self.buffer.0, st_idx);
+                    if Self::is_end(&t, self.frame.prev) {
+                        let result: Option<String> = self.finish_frame();
+                        self.refresh_all_states();
+                        return result;
+                    }
+                    let diff: f32 = t.high - t.low;
+                    self.frame.diffs.push(diff);
+                    let threshold: f32 = if self.frame.diffs.len() >= 4 {
+                        split_threshold(&self.frame.diffs)
+                    } else {
+                        0.0
+                    };
+                    let bit: u8 = (diff > threshold) as u8;
+                    self.frame.prev = if bit == 1 { Tone::High } else { Tone::Low };
+                    self.bits.push(bit);
+                    if self.frame.diffs.len() > MAX_FRAME_BYTES * 8 {
+                        self.refresh_all_states();
+                        return None;
+                    }
+                    self.frame.phase = Phase::Next;
+                }
+            }
+            st_idx += pulse_size;
             self.set_st_idx(st_idx);
         }
         None
+    }
+
+    fn is_end(t: &Tones, prev: Tone) -> bool {
+        let over_low: bool = t.end - t.low >= DB_THRESHOLD;
+        let over_high: bool = t.end - t.high >= DB_THRESHOLD
+            || (prev == Tone::High && t.end - t.high >= -END_ECHO_ALLOWANCE);
+        over_low && over_high
+    }
+
+    fn finish_frame(&mut self) -> Option<String> {
+        let n: usize = self.frame.diffs.len();
+        if n == 0 || n % 8 != 0 {
+            return None;
+        }
+        let threshold: f32 = split_threshold(&self.frame.diffs);
+        let bits: Vec<u8> = self.frame.diffs.iter().map(|&d| (d > threshold) as u8).collect();
+        let string: String = bits_to_string(&bits);
+        println!("\n# Decoded Bits: {}\n", string);
+        Some(string)
+    }
+
+    fn align_next(&self, st_idx: usize, shift: usize) -> usize {
+        let step: usize = (shift / 8).max(1);
+        let mut best_idx: usize = st_idx;
+        let mut best: f32 = f32::NEG_INFINITY;
+        let mut idx: usize = st_idx.saturating_sub(shift);
+        while idx <= st_idx + shift {
+            let t: Tones = self.reader.read(&self.buffer.0, idx);
+            let margin: f32 = t.next - t.max_except(&[Tone::Next]);
+            if margin > best {
+                best = margin;
+                best_idx = idx;
+            }
+            idx += step;
+        }
+        best_idx
     }
 
     fn find_start_idx(&mut self) -> Option<usize> {
@@ -260,27 +323,6 @@ impl Receiver {
         start_margin.min(next_margin)
     }
 
-    fn realign_on_next(&self, st_idx: usize, shift: usize) -> usize {
-        let step: usize = (shift / 8).max(1);
-        let mut best_idx: usize = st_idx;
-        let mut best: f32 = f32::NEG_INFINITY;
-        let mut idx: usize = st_idx.saturating_sub(shift);
-        while idx <= st_idx + shift {
-            let m: RxMagnitudes = self.normalized_magnitudes(idx);
-            let margin: f32 = m.margin_of(m.next);
-            if margin > best {
-                best = margin;
-                best_idx = idx;
-            }
-            idx += step;
-        }
-        if best >= 0.0 {
-            best_idx
-        } else {
-            st_idx
-        }
-    }
-
     fn normalized_window(&self, st_idx: usize) -> Vec<f32> {
         let en_idx: usize = self.get_pulse_sized_en_idx(st_idx);
         let mut window: Vec<f32> = self.buffer.0[st_idx..en_idx].to_vec();
@@ -292,15 +334,6 @@ impl Receiver {
     fn normalized_magnitudes(&self, st_idx: usize) -> RxMagnitudes {
         let window: Vec<f32> = self.normalized_window(st_idx);
         self.get_magnitudes(&window)
-    }
-
-    fn receive_bits(&mut self, st_idx: usize) -> RxOutput {
-        self.re_normalize_pulse_sized_samples(st_idx);
-        let samples: &[f32] = self.get_pulse_sized_samples(st_idx);
-        let mut magnitudes: RxMagnitudes = self.get_magnitudes(samples);
-        magnitudes.threshold = READ_THRESHOLD;
-        let output: RxOutput = self.resolver.resolve(&magnitudes);
-        output
     }
 
     fn get_start_magnitude(&self, samples: &[f32]) -> f32 {
@@ -349,7 +382,6 @@ impl Receiver {
             DB_THRESHOLD,
         );
 
-        // print_detected_magnitudes(&magnitudes);
         magnitudes
     }
 
@@ -357,23 +389,6 @@ impl Receiver {
         let time_for_one_cycle: f32 = 1.0 / frequency;
         let chunk_time: f32 = cycles as f32 * time_for_one_cycle;
         (chunk_time * self.spec.sample_rate() as f32).ceil() as usize
-    }
-
-    fn get_pulse_sized_samples<'a>(&'a self, st_idx: usize) -> &'a [f32] {
-        let en_idx: usize = self.get_pulse_sized_en_idx(st_idx);
-        &self.buffer.0[st_idx..en_idx]
-    }
-
-    fn get_mut_pulse_sized_samples<'a>(&'a mut self, st_idx: usize) -> &'a mut [f32] {
-        let en_idx: usize = self.get_pulse_sized_en_idx(st_idx);
-        &mut self.buffer.0[st_idx..en_idx]
-    }
-
-    fn re_normalize_pulse_sized_samples<'a>(&'a mut self, st_idx: usize) {
-        let samples: &mut [f32] = self.get_mut_pulse_sized_samples(st_idx);
-
-        let mut normalizer: Normalizer<'_> = Normalizer::new(samples);
-        normalizer.normalize_floor(1.0, 0.0);
     }
 
     fn get_pulse_sized_en_idx(&self, st_idx: usize) -> usize {
@@ -409,4 +424,147 @@ fn print_detected_magnitudes(magnitudes: &RxMagnitudes) {
     if printed {
         println!();
     }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Tone {
+    Low,
+    Next,
+    High,
+    Start,
+    End,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Phase {
+    Next,
+    Data,
+}
+
+struct Frame {
+    started: bool,
+    phase: Phase,
+    prev: Tone,
+    diffs: Vec<f32>,
+}
+
+impl Frame {
+    fn new() -> Self {
+        Frame {
+            started: false,
+            phase: Phase::Next,
+            prev: Tone::Start,
+            diffs: Vec::new(),
+        }
+    }
+}
+
+struct Tones {
+    low: f32,
+    next: f32,
+    high: f32,
+    start: f32,
+    end: f32,
+}
+
+impl Tones {
+    fn get(&self, tone: Tone) -> f32 {
+        match tone {
+            Tone::Low => self.low,
+            Tone::Next => self.next,
+            Tone::High => self.high,
+            Tone::Start => self.start,
+            Tone::End => self.end,
+        }
+    }
+
+    fn max_except(&self, skip: &[Tone]) -> f32 {
+        [Tone::Low, Tone::Next, Tone::High, Tone::Start, Tone::End]
+            .iter()
+            .filter(|t| !skip.contains(t))
+            .map(|&t| self.get(t))
+            .fold(f32::NEG_INFINITY, f32::max)
+    }
+}
+
+struct ToneReader {
+    offset: usize,
+    basis: [(Vec<f32>, Vec<f32>); 5],
+    scale: f32,
+}
+
+impl ToneReader {
+    fn new(profile: &Profile, pulses: &SizedPulses, spec: &AudioSpec) -> Self {
+        let tone_size: usize = pulses.tone_size();
+        let size: usize = (tone_size * 2 / 3).max(2);
+        let offset: usize = (tone_size - size) / 2;
+        let rate: f32 = spec.sample_rate() as f32;
+        let freqs: [f32; 5] = [
+            profile.bits.low.hz(),
+            profile.markers.next.hz(),
+            profile.bits.high.hz(),
+            profile.markers.start.hz(),
+            profile.markers.end.hz(),
+        ];
+        let make = |f: f32| -> (Vec<f32>, Vec<f32>) {
+            let mut c: Vec<f32> = Vec::with_capacity(size);
+            let mut s: Vec<f32> = Vec::with_capacity(size);
+            for n in 0..size {
+                let w: f32 = 0.5 - 0.5 * (2.0 * std::f32::consts::PI * n as f32 / (size - 1) as f32).cos();
+                let a: f32 = 2.0 * std::f32::consts::PI * f * n as f32 / rate;
+                c.push(w * a.cos());
+                s.push(w * a.sin());
+            }
+            (c, s)
+        };
+        let basis: [(Vec<f32>, Vec<f32>); 5] = [make(freqs[0]), make(freqs[1]), make(freqs[2]), make(freqs[3]), make(freqs[4])];
+        ToneReader {
+            offset,
+            basis,
+            scale: 4.0 / size as f32,
+        }
+    }
+
+    fn read(&self, samples: &[f32], st_idx: usize) -> Tones {
+        let from: usize = (st_idx + self.offset).min(samples.len());
+        let window: &[f32] = &samples[from..];
+        let level = |(c, s): &(Vec<f32>, Vec<f32>)| -> f32 {
+            let mut re: f32 = 0.0;
+            let mut im: f32 = 0.0;
+            for ((x, cc), ss) in window.iter().zip(c.iter()).zip(s.iter()) {
+                re += x * cc;
+                im += x * ss;
+            }
+            20.0 * ((re * re + im * im).sqrt() * self.scale + 1e-12).log10()
+        };
+        Tones {
+            low: level(&self.basis[0]),
+            next: level(&self.basis[1]),
+            high: level(&self.basis[2]),
+            start: level(&self.basis[3]),
+            end: level(&self.basis[4]),
+        }
+    }
+}
+
+fn split_threshold(values: &[f32]) -> f32 {
+    let mut v: Vec<f32> = values.to_vec();
+    v.sort_by(|a, b| a.total_cmp(b));
+    if v.len() < 2 {
+        return 0.0;
+    }
+    let mut best: f32 = f32::INFINITY;
+    let mut cut: f32 = 0.0;
+    for i in 1..v.len() {
+        let spread = |part: &[f32]| -> f32 {
+            let mean: f32 = part.iter().sum::<f32>() / part.len() as f32;
+            part.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>()
+        };
+        let cost: f32 = spread(&v[..i]) + spread(&v[i..]);
+        if cost < best {
+            best = cost;
+            cut = (v[i - 1] + v[i]) / 2.0;
+        }
+    }
+    cut
 }
